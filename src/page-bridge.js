@@ -84,10 +84,10 @@
     for (let depth = 0; depth < 12 && cur; depth++) {
       const ctx = cur[8];
       if (ctx && typeof ctx === 'object') {
-        if (!tileData) {
+        if (!tileData && depth <= 2) {
           if (isMediaTileObject(ctx.Oa)) {
             tileData = ctx.Oa;
-          } else {
+          } else if (depth <= 1) {
             for (const val of Object.values(ctx)) {
               if (isMediaTileObject(val)) {
                 tileData = val;
@@ -155,18 +155,34 @@
   // onto rendered DOM tiles so the isolated-world content script can identify
   // them without depending on scroll coordinates.
   function syncDomTileAttributes() {
-    const tiles = document.querySelectorAll('flow-grid-tile-container');
-    let stamped = 0;
-    for (const tileEl of tiles) {
+    const tiles = [...document.querySelectorAll('flow-grid-tile-container')];
+    const resolved = tiles.map((tileEl) => {
       if (!tileEl.querySelector('flow-video-tile, flow-image-tile')) {
-        delete tileEl.dataset.fbdMediaId;
-        delete tileEl.dataset.fbdTitle;
-        delete tileEl.dataset.fbdMediaType;
-        continue;
+        return { tileEl, data: null };
       }
       const res = resolveFromTileElement(tileEl);
       const data = res?.tileData;
-      if (data && isDownloadableMediaData(data)) {
+      return {
+        tileEl,
+        data: data && isDownloadableMediaData(data) ? data : null,
+      };
+    });
+
+    const matched = resolved.filter((entry) => entry.data);
+    const uniqueIds = new Set(matched.map((entry) => entry.data.primaryMediaId));
+    if (matched.length >= 2 && uniqueIds.size === 1) {
+      // Guard against an ancestor/shared media object leaking onto every tile.
+      for (const { tileEl } of resolved) {
+        delete tileEl.dataset.fbdMediaId;
+        delete tileEl.dataset.fbdTitle;
+        delete tileEl.dataset.fbdMediaType;
+      }
+      return { stamped: 0 };
+    }
+
+    let stamped = 0;
+    for (const { tileEl, data } of resolved) {
+      if (data) {
         tileEl.dataset.fbdMediaId = data.primaryMediaId;
         tileEl.dataset.fbdTitle = getTileTitle(data);
         tileEl.dataset.fbdMediaType = data.type;

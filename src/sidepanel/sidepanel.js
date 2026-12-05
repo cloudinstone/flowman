@@ -545,6 +545,7 @@ function createThumbEl(src, thumbType) {
     video.playsInline = true;
     video.preload = 'metadata';
     video.dataset.src = `${src}#t=0.1`;
+    video.addEventListener('error', () => video.remove());
     thumbObserver.observe(video);
     return video;
   }
@@ -553,6 +554,7 @@ function createThumbEl(src, thumbType) {
   img.src = src;
   img.alt = '';
   img.loading = 'lazy';
+  img.addEventListener('error', () => img.remove());
   return img;
 }
 
@@ -704,14 +706,14 @@ function render() {
   const selected = activeSelected();
   const items = activeItems();
   const n = selected.size;
-  const catalogTotal = activeCatalog().length;
+  const totalVisible = new Set([...activeCatalog().map((c) => c.key), ...selected.keys()]).size;
   el.selectionCount.textContent =
     n === 0
-      ? catalogTotal
-        ? `0 of ${catalogTotal} selected`
+      ? totalVisible
+        ? `0 of ${totalVisible} selected`
         : `No ${noun.plural} selected`
-      : catalogTotal
-        ? `${n} of ${catalogTotal} selected`
+      : totalVisible
+        ? `${n} of ${totalVisible} selected`
         : n === 1
           ? `1 ${noun.singular} selected`
           : `${n} ${noun.plural} selected`;

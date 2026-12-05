@@ -1,6 +1,6 @@
 /* Styles injected into Flow's page. Only active while the side panel is connected. */
 
-body:not(.fbd-active) .fbd-check {
+body:not(.fbd-active) .fbd-overlay {
   display: none !important;
 }
 
@@ -8,65 +8,77 @@ body.fbd-active flow-grid-tile-container {
   position: relative;
 }
 
-body.fbd-active flow-grid-tile-container > .fbd-check {
+body.fbd-active flow-grid-tile-container > .fbd-overlay {
   position: absolute;
-  bottom: 10px;
-  right: 10px;
-  z-index: 50;
-  width: 24px;
-  height: 24px;
-  padding: 0;
-  margin: 0;
-  border-radius: 6px;
-  border: 2px solid rgba(255, 255, 255, 0.88);
-  background: rgba(19, 19, 20, 0.68);
-  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
-  color: #062e6f;
+  inset: 0;
+  z-index: 9999;
+  border-radius: 16px;
   display: grid;
   place-items: center;
   cursor: pointer;
+  background: rgba(0, 0, 0, 0.08);
+  transition: background-color 120ms ease;
+}
+
+body.fbd-active flow-grid-tile-container:hover > .fbd-overlay {
+  background: rgba(0, 0, 0, 0.26);
+}
+
+body.fbd-active flow-grid-tile-container[data-fbd-selected='true'] > .fbd-overlay {
+  background: rgba(168, 199, 250, 0.22);
+}
+
+body.fbd-active.fbd-locked flow-grid-tile-container > .fbd-overlay {
+  cursor: default;
+  pointer-events: none;
+}
+
+body.fbd-active flow-grid-tile-container > .fbd-overlay .fbd-check-mark {
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  border: 2px solid rgba(255, 255, 255, 0.85);
+  background: rgba(19, 19, 20, 0.48);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.4);
+  color: #062e6f;
+  display: grid;
+  place-items: center;
+  opacity: 0.72;
   transition:
     background-color 120ms ease,
     border-color 120ms ease,
-    opacity 120ms ease;
+    opacity 120ms ease,
+    transform 120ms ease;
 }
 
-body.fbd-active flow-grid-tile-container > .fbd-check svg {
-  width: 16px;
-  height: 16px;
+body.fbd-active flow-grid-tile-container > .fbd-overlay .fbd-check-mark svg {
+  width: 22px;
+  height: 22px;
   fill: currentColor;
   opacity: 0;
   pointer-events: none;
   transition: opacity 100ms ease;
 }
 
-body.fbd-active flow-grid-tile-container > .fbd-check[aria-checked='true'] {
+body.fbd-active flow-grid-tile-container:not([data-fbd-selected='true']):hover > .fbd-overlay .fbd-check-mark {
+  opacity: 1;
+  background: rgba(19, 19, 20, 0.72);
+  border-color: #ffffff;
+  transform: scale(1.06);
+}
+
+body.fbd-active flow-grid-tile-container[data-fbd-selected='true'] > .fbd-overlay .fbd-check-mark {
+  opacity: 1;
   background: #a8c7fa;
   border-color: #a8c7fa;
 }
 
-body.fbd-active flow-grid-tile-container > .fbd-check[aria-checked='true'] svg {
+body.fbd-active flow-grid-tile-container[data-fbd-selected='true'] > .fbd-overlay .fbd-check-mark svg {
   opacity: 1;
 }
 
-body.fbd-active flow-grid-tile-container > .fbd-check:hover:not(:disabled) {
-  border-color: #ffffff;
-  background: rgba(19, 19, 20, 0.85);
-}
-
-body.fbd-active flow-grid-tile-container > .fbd-check[aria-checked='true']:hover:not(:disabled) {
-  background: #d3e3fd;
-  border-color: #d3e3fd;
-}
-
-body.fbd-active flow-grid-tile-container > .fbd-check:focus-visible {
-  outline: 2px solid #a8c7fa;
-  outline-offset: 2px;
-}
-
-body.fbd-active flow-grid-tile-container > .fbd-check:disabled {
-  cursor: default;
-  opacity: 0.45;
+body.fbd-active.fbd-locked flow-grid-tile-container:not([data-fbd-selected='true']) > .fbd-overlay .fbd-check-mark {
+  opacity: 0;
 }
 
 body.fbd-active flow-grid-tile-container[data-fbd-selected='true']::after,
