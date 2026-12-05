@@ -1,7 +1,72 @@
 /* Styles injected into Flow's page. Only active while the side panel is connected. */
 
+body:not(.fbd-active) .fbd-check {
+  display: none !important;
+}
+
 body.fbd-active flow-grid-tile-container {
   position: relative;
+}
+
+body.fbd-active flow-grid-tile-container > .fbd-check {
+  position: absolute;
+  bottom: 10px;
+  right: 10px;
+  z-index: 50;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  margin: 0;
+  border-radius: 6px;
+  border: 2px solid rgba(255, 255, 255, 0.88);
+  background: rgba(19, 19, 20, 0.68);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
+  color: #062e6f;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  transition:
+    background-color 120ms ease,
+    border-color 120ms ease,
+    opacity 120ms ease;
+}
+
+body.fbd-active flow-grid-tile-container > .fbd-check svg {
+  width: 16px;
+  height: 16px;
+  fill: currentColor;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 100ms ease;
+}
+
+body.fbd-active flow-grid-tile-container > .fbd-check[aria-checked='true'] {
+  background: #a8c7fa;
+  border-color: #a8c7fa;
+}
+
+body.fbd-active flow-grid-tile-container > .fbd-check[aria-checked='true'] svg {
+  opacity: 1;
+}
+
+body.fbd-active flow-grid-tile-container > .fbd-check:hover:not(:disabled) {
+  border-color: #ffffff;
+  background: rgba(19, 19, 20, 0.85);
+}
+
+body.fbd-active flow-grid-tile-container > .fbd-check[aria-checked='true']:hover:not(:disabled) {
+  background: #d3e3fd;
+  border-color: #d3e3fd;
+}
+
+body.fbd-active flow-grid-tile-container > .fbd-check:focus-visible {
+  outline: 2px solid #a8c7fa;
+  outline-offset: 2px;
+}
+
+body.fbd-active flow-grid-tile-container > .fbd-check:disabled {
+  cursor: default;
+  opacity: 0.45;
 }
 
 body.fbd-active flow-grid-tile-container[data-fbd-selected='true']::after,

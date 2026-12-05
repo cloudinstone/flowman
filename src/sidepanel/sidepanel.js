@@ -57,6 +57,8 @@ const state = {
   catalog: [],
   /** @type {{VIDEO: Map<string, string>, IMAGE: Map<string, string>}} */
   selectedByType: { VIDEO: new Map(), IMAGE: new Map() },
+  /** @type {Map<string, {thumb: string, thumbType: string}>} */
+  metaByKey: new Map(),
   /** @type {{VIDEO: Array, IMAGE: Array}} */
   itemsByType: { VIDEO: [], IMAGE: [] },
   running: false,
@@ -144,6 +146,7 @@ function connect(tabId, url) {
     // Selection keys are project-scoped media IDs (or fallback grid positions).
     state.catalog = [];
     state.selectedByType = { VIDEO: new Map(), IMAGE: new Map() };
+    state.metaByKey = new Map();
     state.itemsByType = { VIDEO: [], IMAGE: [] };
     state.message = '';
   }
@@ -183,6 +186,12 @@ function onPortMessage(msg) {
       if (state.running) break;
       const type = msg.mediaType === 'IMAGE' ? 'IMAGE' : 'VIDEO';
       const sel = state.selectedByType[type];
+      if (msg.thumb) {
+        state.metaByKey.set(msg.key, {
+          thumb: msg.thumb,
+          thumbType: msg.thumbType || '',
+        });
+      }
       if (msg.checked) sel.set(msg.key, msg.title);
       else sel.delete(msg.key);
       if (type !== state.mediaType) state.mediaType = type;
@@ -371,13 +380,14 @@ function buildQueueFromSelection() {
   state.itemsByType[state.mediaType] = keys.map((key) => {
     const prev = previous.get(key);
     const meta = catalogByKey.get(key);
+    const extraMeta = state.metaByKey.get(key);
     if (prev?.status === 'done') return prev;
     return {
       key,
       title: selected.get(key) || meta?.title || '(untitled)',
       mediaType: meta?.mediaType || state.mediaType,
-      thumb: meta?.thumb || prev?.thumb || '',
-      thumbType: meta?.thumbType || prev?.thumbType || '',
+      thumb: meta?.thumb || extraMeta?.thumb || prev?.thumb || '',
+      thumbType: meta?.thumbType || extraMeta?.thumbType || prev?.thumbType || '',
       status: 'queued',
       detail: '',
     };
@@ -591,9 +601,19 @@ function renderList() {
   }
 
   const itemByKey = new Map(items.map((i) => [i.key, i]));
-  const rows = catalog.length
-    ? catalog
-    : [...selected.entries()].map(([key, title]) => ({ key, title, thumb: '' }));
+  const catalogKeys = new Set(catalog.map((c) => c.key));
+  const extraSelected = [...selected.entries()]
+    .filter(([key]) => !catalogKeys.has(key))
+    .map(([key, title]) => {
+      const extraMeta = state.metaByKey.get(key);
+      return {
+        key,
+        title,
+        thumb: extraMeta?.thumb || '',
+        thumbType: extraMeta?.thumbType || '',
+      };
+    });
+  const rows = catalog.length ? [...extraSelected, ...catalog] : extraSelected;
 
   el.list.replaceChildren(
     ...rows.map((entry) => {
@@ -612,7 +632,11 @@ function renderList() {
 
       li.addEventListener('click', () => toggleSelection(entry.key, entry.title));
 
-      const thumb = createThumbEl(entry.thumb || prev?.thumb, entry.thumbType || prev?.thumbType);
+      const extraMeta = state.metaByKey.get(entry.key);
+      const thumb = createThumbEl(
+        entry.thumb || extraMeta?.thumb || prev?.thumb,
+        entry.thumbType || extraMeta?.thumbType || prev?.thumbType,
+      );
 
       const content = document.createElement('div');
       content.className = 'content';

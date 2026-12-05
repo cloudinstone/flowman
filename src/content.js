@@ -69,6 +69,48 @@
   const tileMediaType = (tile) =>
     tile.dataset.fbdMediaType || (tile.querySelector('flow-image-tile') ? 'IMAGE' : 'VIDEO');
 
+  const normalizeAsbUrl = (url) =>
+    typeof url === 'string'
+      ? url.replace('https://lh3.googleusercontent.com/asb/', 'https://flow.google.com/asb/')
+      : '';
+
+  function extractDomThumb(tile) {
+    const isImageTile = !!tile.querySelector('flow-image-tile');
+    const candidates = isImageTile
+      ? [{ el: tile.querySelector('flow-image-tile img[src], img[src]'), attr: 'src', type: 'image' }]
+      : [
+          { el: tile.querySelector('flow-video-tile video[src], video[src]'), attr: 'src', type: 'video' },
+          {
+            el: tile.querySelector('flow-video-tile video source[src], video source[src]'),
+            attr: 'src',
+            type: 'video',
+          },
+          { el: tile.querySelector('flow-video-tile video[poster], video[poster]'), attr: 'poster', type: 'image' },
+          { el: tile.querySelector('flow-video-tile img[src], img[src]'), attr: 'src', type: 'image' },
+        ];
+
+    for (const { el, attr, type } of candidates) {
+      const raw = el?.getAttribute?.(attr) || el?.[attr] || '';
+      if (!/^https:\/\//i.test(raw)) continue;
+      const thumb = normalizeAsbUrl(raw);
+      const thumbType = thumb.includes('=mm') ? 'video' : type;
+      return { thumb, thumbType };
+    }
+    return { thumb: '', thumbType: '' };
+  }
+
+  function extractDomAssetToken(tile) {
+    const mediaEls = tile.querySelectorAll('img[src], video[poster], video[src], video source[src]');
+    for (const el of mediaEls) {
+      for (const attr of ['src', 'poster']) {
+        const val = el.getAttribute?.(attr) || '';
+        const match = val.match(/(?:flow\.google\.com|lh3\.googleusercontent\.com)\/asb\/([^=?#/]+)/);
+        if (match?.[1]) return match[1];
+      }
+    }
+    return '';
+  }
+
   // Failed generations have no context menu.
   const isDownloadableTile = (tile) =>
     !!tile.querySelector('flow-video-tile, flow-image-tile') &&
@@ -101,8 +143,37 @@
     if (!isPositionKey(a) || !isPositionKey(b)) return false;
     const [at, al] = parseKey(a);
     const [bt, bl] = parseKey(b);
-    return Math.abs(at - bt) <= 4 && Math.abs(al - bl) <= 4;
+    return Math.abs(at - bt) <= 8 && Math.abs(al - bl) <= 8;
   };
+
+  let lastScanEntries = [];
+
+  function resolveCanonicalKey(rawKey, title, mediaType) {
+    if (
+      !rawKey ||
+      !isPositionKey(rawKey) ||
+      view.selected.has(rawKey) ||
+      view.statuses.has(rawKey)
+    ) {
+      return rawKey;
+    }
+    const candidates = [];
+    for (const k of view.selected) {
+      if (isPositionKey(k) && keysMatch(k, rawKey)) candidates.push({ key: k, score: 2 });
+    }
+    for (const k of view.statuses.keys()) {
+      if (isPositionKey(k) && keysMatch(k, rawKey)) candidates.push({ key: k, score: 2 });
+    }
+    for (const entry of lastScanEntries) {
+      if (!isPositionKey(entry.key) || !keysMatch(entry.key, rawKey)) continue;
+      const sameMeta =
+        (!title || entry.title === title) && (!mediaType || entry.mediaType === mediaType);
+      candidates.push({ key: entry.key, score: sameMeta ? 3 : 1 });
+    }
+    if (!candidates.length) return rawKey;
+    candidates.sort((a, b) => b.score - a.score);
+    return candidates[0].key;
+  }
 
   const menuItems = () => [
     ...document.querySelectorAll('.cdk-overlay-container [role="menu"] [role="menuitem"]'),
@@ -130,25 +201,99 @@
   async function scanAllVideos() {
     try {
       const videos = await callBridge('scan');
-      if (Array.isArray(videos) && videos.length > 0) return videos;
-    } catch {
-      // Fall through to DOM scan if bridge is unavailable.
+      if (Array.isArray(videos) && videos.length > 0) {
+        lastScanEntries = videos.map((v) => ({
+          key: v.key,
+          title: v.title,
+          mediaType: v.mediaType || 'VIDEO',
+        }));
+        return videos;
+      }
+    } catch (err) {
+      console.warn('[Flowman] Page bridge scan unavailable, falling back to DOM scan:', err);
     }
 
     const scroller = getScroller();
     if (!scroller) throw new Error('Media grid not found. Open a project in Flow first.');
     const original = scroller.scrollTop;
-    const found = new Map();
+    const entries = [];
+    const byExactKey = new Map();
+    const byAssetToken = new Map();
+    let prevStepByEl = new Map();
+
     scroller.scrollTop = 0;
     await sleep(RENDER_WAIT_MS);
     for (;;) {
       await callBridge('sync-dom').catch(() => {});
+      const scrollerRect = scroller.getBoundingClientRect();
+      const currStepByEl = new Map();
+
       for (const tile of downloadableTiles()) {
-        found.set(tileKey(tile, scroller), {
-          title: tileTitle(tile),
-          mediaType: tileMediaType(tile),
-        });
+        const rect = tile.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) continue;
+        const key = tileKey(tile, scroller);
+        if (!key) continue;
+
+        const title = tileTitle(tile);
+        const mediaType = tileMediaType(tile);
+        const top = Math.round(rect.top - scrollerRect.top + scroller.scrollTop);
+        const left = Math.round(rect.left - scrollerRect.left);
+        const height = Math.round(rect.height);
+        const viewportTop = rect.top;
+        const assetToken = extractDomAssetToken(tile);
+        const { thumb, thumbType } = extractDomThumb(tile);
+
+        let existing = byExactKey.get(key);
+        if (!existing && assetToken) {
+          existing = byAssetToken.get(assetToken);
+        }
+        if (!existing) {
+          const prev = prevStepByEl.get(tile);
+          // Only treat the same DOM node as the same item if it moved upward in the viewport
+          // as scrollTop advanced, proving virtual scroll did not recycle it to a new row.
+          if (
+            prev &&
+            viewportTop < prev.viewportTop &&
+            prev.title === title &&
+            prev.mediaType === mediaType &&
+            Math.abs(prev.left - left) <= 16
+          ) {
+            existing = prev.entry;
+          }
+        }
+        if (!existing && isPositionKey(key)) {
+          existing = entries.find(
+            (entry) =>
+              isPositionKey(entry.key) &&
+              entry.title === title &&
+              entry.mediaType === mediaType &&
+              Math.abs(entry.left - left) <= 12 &&
+              Math.abs(entry.top - top) < Math.max(16, Math.min(entry.height, height) * 0.45),
+          );
+        }
+
+        if (existing) {
+          if (!existing.thumb && thumb) {
+            existing.thumb = thumb;
+            existing.thumbType = thumbType;
+          }
+          if (assetToken && !byAssetToken.has(assetToken)) {
+            byAssetToken.set(assetToken, existing);
+          }
+          if (!byExactKey.has(key)) {
+            byExactKey.set(key, existing);
+          }
+        } else {
+          existing = { key, title, mediaType, thumb, thumbType, top, left, height };
+          entries.push(existing);
+          byExactKey.set(key, existing);
+          if (assetToken) byAssetToken.set(assetToken, existing);
+        }
+
+        currStepByEl.set(tile, { entry: existing, viewportTop, left, title, mediaType });
       }
+
+      prevStepByEl = currStepByEl;
       if (scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 2) break;
       const prev = scroller.scrollTop;
       scroller.scrollTop += Math.floor(scroller.clientHeight * 0.7);
@@ -156,9 +301,21 @@
       if (scroller.scrollTop === prev) break;
     }
     scroller.scrollTop = original;
-    return [...found.entries()]
-      .sort(([a], [b]) => compareKeys(a, b))
-      .map(([key, info]) => ({ key, title: info.title, mediaType: info.mediaType }));
+    entries.sort((a, b) => compareKeys(a.key, b.key));
+    lastScanEntries = entries.map(({ key, title, mediaType, top, left }) => ({
+      key,
+      title,
+      mediaType,
+      top,
+      left,
+    }));
+    return entries.map(({ key, title, mediaType, thumb, thumbType }) => ({
+      key,
+      title,
+      mediaType,
+      thumb,
+      thumbType,
+    }));
   }
 
   async function scrollToKey(scroller, key) {
@@ -178,8 +335,49 @@
     const atPos = await scrollToKey(scroller, item.key);
     if (atPos && tileTitle(atPos) === item.title) return { tile: atPos, key: item.key };
 
-    const matches = (await scanAllVideos()).filter((v) => v.title === item.title);
+    if (isPositionKey(item.key)) {
+      const [targetTop, targetLeft] = parseKey(item.key);
+      const nearby = downloadableTiles()
+        .filter(
+          (t) =>
+            tileTitle(t) === item.title &&
+            (!item.mediaType || tileMediaType(t) === item.mediaType),
+        )
+        .map((t) => {
+          const k = tileKey(t, scroller);
+          if (!isPositionKey(k)) return null;
+          const [tt, tl] = parseKey(k);
+          return { tile: t, key: k, dist: Math.abs(tt - targetTop) + Math.abs(tl - targetLeft) };
+        })
+        .filter(Boolean)
+        .sort((a, b) => a.dist - b.dist);
+      if (nearby.length && (keysMatch(nearby[0].key, item.key) || nearby[0].dist <= 48)) {
+        return { tile: nearby[0].tile, key: item.key };
+      }
+    }
+
+    const matches = (await scanAllVideos()).filter(
+      (v) => v.title === item.title && (!item.mediaType || v.mediaType === item.mediaType),
+    );
     if (matches.length !== 1) {
+      if (matches.length > 1 && isPositionKey(item.key)) {
+        const [targetTop, targetLeft] = parseKey(item.key);
+        const posMatches = matches
+          .filter((v) => isPositionKey(v.key))
+          .sort((a, b) => {
+            const [at, al] = parseKey(a.key);
+            const [bt, bl] = parseKey(b.key);
+            return (
+              Math.abs(at - targetTop) +
+              Math.abs(al - targetLeft) -
+              (Math.abs(bt - targetTop) + Math.abs(bl - targetLeft))
+            );
+          });
+        if (posMatches.length) {
+          const tile = await scrollToKey(scroller, posMatches[0].key);
+          if (tile) return { tile, key: posMatches[0].key };
+        }
+      }
       throw new Error('The grid layout changed and this item could not be identified');
     }
     const tile = await scrollToKey(scroller, matches[0].key);
@@ -300,8 +498,70 @@
   }).observe(document.body, { childList: true, subtree: true });
 
   // ---------------------------------------------------------------------------
-  // In-grid status outlines & Alt/Option+Click selection
+  // In-grid checkboxes, status outlines & Alt/Option+Click selection
   // ---------------------------------------------------------------------------
+
+  const CHECK_SVG =
+    '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 16.17 4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z"/></svg>';
+
+  function toggleTileSelection(tile) {
+    if (!port || view.locked) return;
+    const scroller = getScroller();
+    if (!scroller) return;
+    const title = tileTitle(tile);
+    const mediaType = tileMediaType(tile);
+    const key = resolveCanonicalKey(tileKey(tile, scroller), title, mediaType);
+    if (!key) return;
+
+    const nextChecked = !view.selected.has(key);
+    if (nextChecked) {
+      view.selected.add(key);
+      tile.dataset.fbdSelected = 'true';
+    } else {
+      view.selected.delete(key);
+      delete tile.dataset.fbdSelected;
+    }
+
+    const cb = tile.querySelector(':scope > .fbd-check');
+    if (cb) cb.setAttribute('aria-checked', String(nextChecked));
+
+    const { thumb, thumbType } = extractDomThumb(tile);
+    port.postMessage({
+      type: 'toggle',
+      key,
+      title,
+      mediaType,
+      thumb,
+      thumbType,
+      checked: nextChecked,
+    });
+  }
+
+  function ensureTileCheckbox(tile) {
+    let cb = tile.querySelector(':scope > .fbd-check');
+    if (cb) return cb;
+
+    cb = document.createElement('button');
+    cb.type = 'button';
+    cb.className = 'fbd-check';
+    cb.setAttribute('role', 'checkbox');
+    cb.setAttribute('aria-label', 'Select for batch download');
+    cb.title = 'Select for batch download';
+    cb.innerHTML = CHECK_SVG;
+
+    for (const evt of ['pointerdown', 'mousedown', 'mouseup', 'pointerup', 'dblclick']) {
+      cb.addEventListener(evt, (e) => e.stopPropagation());
+    }
+    cb.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation();
+      toggleTileSelection(tile);
+    });
+
+    tile.appendChild(cb);
+    return cb;
+  }
 
   async function syncTiles() {
     if (port) {
@@ -309,26 +569,43 @@
     }
     const scroller = getScroller();
     for (const tile of allTiles()) {
-      // Clean up any legacy checkbox from earlier versions.
-      tile.querySelector(':scope > .fbd-check')?.remove();
-
       if (!port || !scroller || !isDownloadableTile(tile)) {
+        tile.querySelector(':scope > .fbd-check')?.remove();
         delete tile.dataset.fbdSelected;
         delete tile.dataset.fbdStatus;
         continue;
       }
-      const key = tileKey(tile, scroller);
-      if (view.selected.has(key)) tile.dataset.fbdSelected = 'true';
-      else delete tile.dataset.fbdSelected;
 
-      const status = view.statuses.get(key);
-      if (status) tile.dataset.fbdStatus = status;
-      else delete tile.dataset.fbdStatus;
+      const title = tileTitle(tile);
+      const mediaType = tileMediaType(tile);
+      const key = resolveCanonicalKey(tileKey(tile, scroller), title, mediaType);
+      const selected = !!key && view.selected.has(key);
+      const status = key ? view.statuses.get(key) : '';
+
+      const cb = ensureTileCheckbox(tile);
+      const checkedStr = String(selected);
+      if (cb.getAttribute('aria-checked') !== checkedStr) {
+        cb.setAttribute('aria-checked', checkedStr);
+      }
+      if (cb.disabled !== view.locked) {
+        cb.disabled = view.locked;
+      }
+
+      if (selected) {
+        if (tile.dataset.fbdSelected !== 'true') tile.dataset.fbdSelected = 'true';
+      } else if ('fbdSelected' in tile.dataset) {
+        delete tile.dataset.fbdSelected;
+      }
+
+      if (status) {
+        if (tile.dataset.fbdStatus !== status) tile.dataset.fbdStatus = status;
+      } else if ('fbdStatus' in tile.dataset) {
+        delete tile.dataset.fbdStatus;
+      }
     }
   }
 
-  // Support Alt/Option + Click on any video tile to toggle selection without
-  // placing a permanent checkbox overlay over narrow 9:16 tiles.
+  // Support Alt/Option + Click anywhere on a downloadable tile as a quick shortcut.
   for (const evtName of ['pointerdown', 'mousedown', 'click']) {
     document.addEventListener(
       evtName,
@@ -340,18 +617,7 @@
         e.stopPropagation();
         e.stopImmediatePropagation();
         if (evtName !== 'click') return;
-
-        const scroller = getScroller();
-        if (!scroller) return;
-        const key = tileKey(tile, scroller);
-        if (!key) return;
-        port.postMessage({
-          type: 'toggle',
-          key,
-          title: tileTitle(tile),
-          mediaType: tileMediaType(tile),
-          checked: !view.selected.has(key),
-        });
+        toggleTileSelection(tile);
       },
       true,
     );

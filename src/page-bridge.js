@@ -41,6 +41,37 @@
     return captured;
   }
 
+  function isMediaTileObject(obj) {
+    return (
+      !!obj &&
+      typeof obj === 'object' &&
+      (obj.type === 'VIDEO' || obj.type === 'IMAGE') &&
+      typeof obj.primaryMediaId === 'string' &&
+      obj.primaryMediaId.length > 0
+    );
+  }
+
+  function findTileDetails(tile) {
+    if (!tile || typeof tile !== 'object') return null;
+    if (
+      tile.Db &&
+      typeof tile.Db === 'object' &&
+      ('Tc' in tile.Db || 'Yb' in tile.Db || 'prompt' in tile.Db)
+    ) {
+      return tile.Db;
+    }
+    for (const val of Object.values(tile)) {
+      if (!val || typeof val !== 'object' || Array.isArray(val)) continue;
+      if (typeof val.prompt === 'string') return val;
+      for (const inner of Object.values(val)) {
+        if (typeof inner === 'string' && (inner === 'success' || inner.includes('/asb/'))) {
+          return val;
+        }
+      }
+    }
+    return tile.Db && typeof tile.Db === 'object' ? tile.Db : null;
+  }
+
   // Extract the tile model (`Oa`) and parent `flow-project-page` component
   // instance from a captured tile LView.
   function resolveFromTileElement(tileEl) {
@@ -53,8 +84,17 @@
     for (let depth = 0; depth < 12 && cur; depth++) {
       const ctx = cur[8];
       if (ctx && typeof ctx === 'object') {
-        if (!tileData && ctx.Oa && typeof ctx.Oa === 'object') {
-          tileData = ctx.Oa;
+        if (!tileData) {
+          if (isMediaTileObject(ctx.Oa)) {
+            tileData = ctx.Oa;
+          } else {
+            for (const val of Object.values(ctx)) {
+              if (isMediaTileObject(val)) {
+                tileData = val;
+                break;
+              }
+            }
+          }
         }
         if (
           !pageComp &&
@@ -80,23 +120,25 @@
   }
 
   function isDownloadableMediaData(tile) {
-    return (
-      tile &&
-      (tile.type === 'VIDEO' || tile.type === 'IMAGE') &&
-      !tile.wb &&
-      typeof tile.primaryMediaId === 'string' &&
-      tile.primaryMediaId.length > 0 &&
-      tile.Db?.Tc === 'success'
-    );
+    if (!isMediaTileObject(tile) || tile.wb) return false;
+    const details = findTileDetails(tile);
+    if (!details) return false;
+    if (typeof details.Tc === 'string') return details.Tc === 'success';
+    return Object.values(details).includes('success');
   }
 
   function getTileTitle(tile) {
-    return (tile?.displayName || tile?.Db?.prompt || '').trim() || '(untitled)';
+    const details = findTileDetails(tile);
+    return (tile?.displayName || details?.prompt || '').trim() || '(untitled)';
   }
 
   function getTileThumb(tile) {
-    const raw = tile?.Db?.Yb;
-    if (typeof raw !== 'string' || !raw) return { thumb: '', thumbType: '' };
+    const details = findTileDetails(tile);
+    let raw = typeof details?.Yb === 'string' ? details.Yb : '';
+    if (!raw && details) {
+      raw = Object.values(details).find((v) => typeof v === 'string' && v.includes('/asb/')) || '';
+    }
+    if (!raw) return { thumb: '', thumbType: '' };
     const normalized = raw.replace(
       'https://lh3.googleusercontent.com/asb/',
       'https://flow.google.com/asb/',
