@@ -199,7 +199,9 @@ function onPortMessage(msg) {
       break;
     }
     case 'flow-error':
-      pendingDownload?.reject(new Error(`Flow: ${msg.text}`));
+      if (!pendingDownload || pendingDownload.id !== null) break;
+      if (msg.triggerId && msg.triggerId !== pendingDownload.triggerId) break;
+      pendingDownload.reject(new Error(`Flow: ${msg.text}`));
       break;
     case 'layout-changed':
       if (!state.running && (state.selectedByType.VIDEO.size || state.selectedByType.IMAGE.size)) {
@@ -252,33 +254,83 @@ chrome.tabs.onUpdated.addListener((tabId, info) => {
 // Download tracking
 // -----------------------------------------------------------------------------
 
-/** @type {null | {id: number|null, filename: string, resolve: Function, reject: Function}} */
+const isPositionKey = (key) => typeof key === 'string' && /^\d+:\d+$/.test(key);
+
+function keysNear(a, b, tol = 12) {
+  if (!a || !b) return false;
+  if (a === b) return true;
+  if (!isPositionKey(a) || !isPositionKey(b)) return false;
+  const [at, al] = a.split(':').map(Number);
+  const [bt, bl] = b.split(':').map(Number);
+  return Math.abs(at - bt) <= tol && Math.abs(al - bl) <= tol;
+}
+
+function isLikelyFlowDownload(item) {
+  const url = item?.finalUrl || item?.url || '';
+  const referrer = item?.referrer || '';
+  if (!url) return true;
+  if (url.startsWith('blob:https://flow.google.com/') || url.startsWith('data:')) {
+    return true;
+  }
+  if (referrer.startsWith('https://flow.google.com/')) {
+    return true;
+  }
+  try {
+    const { hostname } = new URL(url);
+    return (
+      hostname === 'flow.google.com' ||
+      hostname.endsWith('.google.com') ||
+      hostname.endsWith('.googleusercontent.com') ||
+      hostname.endsWith('.googleapis.com') ||
+      hostname.endsWith('.gstatic.com')
+    );
+  } catch {
+    return false;
+  }
+}
+
+let triggerSeq = 0;
+/** @type {null | {id: number|null, triggerId: number, filename: string, resolve: Function, reject: Function}} */
 let pendingDownload = null;
 
-function waitForDownload(timeoutMs) {
+function waitForDownload(timeoutMs, triggerId) {
+  let settled = false;
+  let completed = false;
+  let entry = null;
   const promise = new Promise((resolve, reject) => {
-    const finish = (fn, value) => {
+    const finish = (fn, value, isComplete = false) => {
+      if (settled) return;
+      settled = true;
+      completed = isComplete;
       clearTimeout(timer);
-      pendingDownload = null;
+      if (pendingDownload === entry) pendingDownload = null;
       fn(value);
     };
     const timer = setTimeout(
       () => finish(reject, new Error('No download started within 15 minutes')),
       timeoutMs,
     );
-    pendingDownload = {
+    entry = {
       id: null,
+      triggerId,
       filename: '',
-      resolve: (v) => finish(resolve, v),
-      reject: (e) => finish(reject, e),
+      resolve: (v) => finish(resolve, v, true),
+      reject: (e) => finish(reject, e, false),
     };
+    pendingDownload = entry;
   });
   promise.catch(() => {}); // Avoid unhandled-rejection noise; callers still await it.
-  return promise;
+  return {
+    promise,
+    hasStarted: () => Boolean(entry && entry.id !== null) || completed,
+    isSettled: () => settled,
+    reject: (err) => entry?.reject(err),
+  };
 }
 
 chrome.downloads.onCreated.addListener((item) => {
   if (!pendingDownload || pendingDownload.id !== null) return;
+  if (!isLikelyFlowDownload(item)) return;
   pendingDownload.id = item.id;
   pendingDownload.filename = item.filename || '';
   setCurrentDetail('Saving file');
@@ -297,25 +349,69 @@ chrome.downloads.onChanged.addListener((delta) => {
 // Queue
 // -----------------------------------------------------------------------------
 
-async function downloadOne(item) {
+function remapItemKey(item, oldKey, newKey, { posKey = '', mediaId = '' } = {}) {
+  if (posKey) item.posKey = posKey;
+  if (mediaId) item.mediaId = mediaId;
+  if (!newKey || newKey === oldKey) return;
+  item.key = newKey;
+
+  const type = item.mediaType || state.mediaType;
+  const sel = state.selectedByType[type];
+  if (sel?.has(oldKey)) {
+    const title = sel.get(oldKey);
+    sel.delete(oldKey);
+    if (!sel.has(newKey)) sel.set(newKey, title);
+  }
+  const meta = state.metaByKey.get(oldKey);
+  if (meta && !state.metaByKey.has(newKey)) {
+    state.metaByKey.set(newKey, meta);
+  }
+  const catalogHasNew = state.catalog.some((c) => c.key === newKey);
+  if (!catalogHasNew) {
+    for (const entry of state.catalog) {
+      if (entry.key === oldKey) entry.key = newKey;
+    }
+  }
+}
+
+async function downloadOne(item, claimedKeys) {
   const res = activeResolution();
-  const done = waitForDownload(ITEM_TIMEOUT_MS);
+  const triggerId = ++triggerSeq;
+  const waiter = waitForDownload(ITEM_TIMEOUT_MS, triggerId);
+  const prevKey = item.key;
   try {
-    const { key } = await rpc('trigger', {
+    const triggered = await rpc('trigger', {
       item: {
         key: item.key,
         title: item.title,
         mediaType: item.mediaType || state.mediaType,
+        thumb: item.thumb || '',
       },
       resolution: res,
+      excludeKeys: [...claimedKeys],
+      triggerId,
     });
-    item.key = key;
+    if (triggered?.key) {
+      remapItemKey(item, prevKey, triggered.key, {
+        posKey: triggered.posKey || '',
+        mediaId: triggered.mediaId || '',
+      });
+      claimedKeys.add(triggered.key);
+    }
+    if (triggered?.posKey) claimedKeys.add(triggered.posKey);
+    if (triggered?.mediaId) claimedKeys.add(triggered.mediaId);
   } catch (err) {
-    pendingDownload?.reject(err);
-    throw err;
+    // If a Flow download already started or finished before the RPC errored/timed out,
+    // keep tracking that live download instead of failing and risking a duplicate retry.
+    if (!waiter.hasStarted()) {
+      waiter.reject(err);
+      throw err;
+    }
   }
-  setCurrentDetail(res === '720p' || res === '1K' ? 'Starting download' : 'Upscaling');
-  const filename = await done;
+  if (!waiter.hasStarted() && !waiter.isSettled()) {
+    setCurrentDetail(res === '720p' || res === '1K' ? 'Starting download' : 'Upscaling');
+  }
+  const filename = await waiter.promise;
   return filename.split(/[\\/]/).pop();
 }
 
@@ -326,6 +422,14 @@ async function runQueue() {
   state.running = true;
   state.stopRequested = false;
   setMessage('');
+  const claimedKeys = new Set();
+  for (const item of activeItems()) {
+    if (item.status === 'done') {
+      if (item.key) claimedKeys.add(item.key);
+      if (item.posKey) claimedKeys.add(item.posKey);
+      if (item.mediaId) claimedKeys.add(item.mediaId);
+    }
+  }
   const ticker = setInterval(renderList, 1000);
   try {
     for (const item of queue) {
@@ -335,7 +439,7 @@ async function runQueue() {
       item.startedAt = Date.now();
       render();
       try {
-        const name = await downloadOne(item);
+        const name = await downloadOne(item, claimedKeys);
         item.status = 'done';
         item.detail = name || 'Downloaded';
       } catch (err) {
@@ -370,13 +474,37 @@ function buildQueueFromSelection() {
   const selected = activeSelected();
   const catalogByKey = new Map(catalog.map((v) => [v.key, v]));
   const catalogOrder = new Map(catalog.map((v, idx) => [v.key, idx]));
-  const keys = [...selected.keys()];
-  if (keys.every((k) => /^\d+:\d+$/.test(k))) {
+  const previous = new Map(activeItems().map((i) => [i.key, i]));
+
+  // Deduplicate drifted position keys that refer to the same tile before queuing.
+  const rawKeys = [...selected.keys()];
+  const keys = [];
+  const keptPosKeys = [];
+  for (const key of rawKeys) {
+    if (isPositionKey(key)) {
+      const title = selected.get(key) || catalogByKey.get(key)?.title || '';
+      const dup = keptPosKeys.find((kept) => kept.title === title && keysNear(kept.key, key));
+      if (dup) {
+        if (previous.get(key)?.status === 'done' && previous.get(dup.key)?.status !== 'done') {
+          const idx = keys.indexOf(dup.key);
+          if (idx !== -1) keys[idx] = key;
+          selected.delete(dup.key);
+          dup.key = key;
+        } else {
+          selected.delete(key);
+        }
+        continue;
+      }
+      keptPosKeys.push({ key, title });
+    }
+    keys.push(key);
+  }
+
+  if (keys.every(isPositionKey)) {
     keys.sort(compareKeys);
   } else {
     keys.sort((a, b) => (catalogOrder.get(a) ?? 1e9) - (catalogOrder.get(b) ?? 1e9));
   }
-  const previous = new Map(activeItems().map((i) => [i.key, i]));
   state.itemsByType[state.mediaType] = keys.map((key) => {
     const prev = previous.get(key);
     const meta = catalogByKey.get(key);
@@ -384,6 +512,8 @@ function buildQueueFromSelection() {
     if (prev?.status === 'done') return prev;
     return {
       key,
+      posKey: meta?.posKey || prev?.posKey || (isPositionKey(key) ? key : ''),
+      mediaId: prev?.mediaId || (!isPositionKey(key) ? key : ''),
       title: selected.get(key) || meta?.title || '(untitled)',
       mediaType: meta?.mediaType || state.mediaType,
       thumb: meta?.thumb || extraMeta?.thumb || prev?.thumb || '',
@@ -442,10 +572,30 @@ async function refreshCatalog({ silent = false } = {}) {
     const items = await rpc('scan');
     state.catalog = Array.isArray(items) ? items : [];
     const catalogMap = new Map(state.catalog.map((v) => [v.key, v]));
-    for (const sel of Object.values(state.selectedByType)) {
-      for (const [k] of sel) {
+    for (const [type, sel] of Object.entries(state.selectedByType)) {
+      for (const [k, title] of [...sel.entries()]) {
         const match = catalogMap.get(k);
-        if (match) sel.set(k, match.title);
+        if (match) {
+          sel.set(k, match.title);
+          continue;
+        }
+        if (isPositionKey(k)) {
+          const near = state.catalog.filter(
+            (v) =>
+              (v.mediaType || 'VIDEO') === type &&
+              v.title === title &&
+              keysNear(v.posKey || v.key, k),
+          );
+          if (near.length === 1) {
+            sel.delete(k);
+            sel.set(near[0].key, near[0].title);
+            const prevItem = state.itemsByType[type].find((i) => i.key === k);
+            if (prevItem && !state.itemsByType[type].some((i) => i.key === near[0].key)) {
+              prevItem.key = near[0].key;
+              if (near[0].posKey) prevItem.posKey = near[0].posKey;
+            }
+          }
+        }
       }
     }
     if (!silent) {

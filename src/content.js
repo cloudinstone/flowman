@@ -16,6 +16,7 @@
   const PORT_NAME = 'fbd';
   const BRIDGE_REQ_EVENT = 'fbd:bridge-req';
   const BRIDGE_RES_EVENT = 'fbd:bridge-res';
+  const BRIDGE_ASYNC_ERR_EVENT = 'fbd:bridge-async-err';
   const BRIDGE_TIMEOUT_MS = 30000;
   const MENU_TIMEOUT_MS = 5000;
   const RENDER_WAIT_MS = 500;
@@ -28,17 +29,34 @@
   // ---------------------------------------------------------------------------
 
   let bridgeSeq = 0;
+  let bridgeResponded = false;
   const bridgePending = new Map();
 
   window.addEventListener(BRIDGE_RES_EVENT, (event) => {
     const detail = event.detail;
     if (!detail || detail.id == null) return;
+    bridgeResponded = true;
     const entry = bridgePending.get(detail.id);
     if (!entry) return;
     bridgePending.delete(detail.id);
     clearTimeout(entry.timer);
-    if (detail.error) entry.reject(new Error(detail.error));
-    else entry.resolve(detail.result);
+    if (detail.error) {
+      const err = new Error(detail.error);
+      err.fallbackable = Boolean(detail.fallbackable);
+      entry.reject(err);
+    } else {
+      entry.resolve(detail.result);
+    }
+  });
+
+  window.addEventListener(BRIDGE_ASYNC_ERR_EVENT, (event) => {
+    const detail = event.detail;
+    if (!port || !detail?.error) return;
+    port.postMessage({
+      type: 'flow-error',
+      text: String(detail.error),
+      triggerId: detail.triggerId || 0,
+    });
   });
 
   function callBridge(type, payload = {}) {
@@ -46,7 +64,9 @@
       const id = ++bridgeSeq;
       const timer = setTimeout(() => {
         bridgePending.delete(id);
-        reject(new Error(`Page bridge timed out (${type})`));
+        const err = new Error(`Page bridge timed out (${type})`);
+        err.timedOut = true;
+        reject(err);
       }, BRIDGE_TIMEOUT_MS);
       bridgePending.set(id, { resolve, reject, timer });
       window.dispatchEvent(
@@ -73,6 +93,17 @@
     typeof url === 'string'
       ? url.replace('https://lh3.googleusercontent.com/asb/', 'https://flow.google.com/asb/')
       : '';
+
+  const thumbBaseUrl = (url) => {
+    const normalized = normalizeAsbUrl(url);
+    return normalized ? normalized.split(/[=?#]/)[0] : '';
+  };
+
+  const thumbsMatch = (a, b) => {
+    const ba = thumbBaseUrl(a);
+    const bb = thumbBaseUrl(b);
+    return Boolean(ba && bb && ba === bb);
+  };
 
   function extractDomThumb(tile) {
     const isImageTile = !!tile.querySelector('flow-image-tile');
@@ -104,37 +135,49 @@
 
   const downloadableTiles = () => allTiles().filter(isDownloadableTile);
 
-  // Prefer the stable `data-fbd-media-id` stamped by `page-bridge.js`;
-  // fall back to virtual-scroll grid position only if unavailable.
-  function tileKey(tile, scroller) {
-    if (tile.dataset.fbdMediaId) return tile.dataset.fbdMediaId;
+  function tilePositionKey(tile, scroller) {
     if (!scroller) return '';
     const r = tile.getBoundingClientRect();
     const s = scroller.getBoundingClientRect();
     return `${Math.round(r.top - s.top + scroller.scrollTop)}:${Math.round(r.left - s.left)}`;
   }
 
-  const isPositionKey = (key) => /^\d+:\d+$/.test(key);
+  // Prefer the stable `data-fbd-media-id` stamped by `page-bridge.js`;
+  // fall back to virtual-scroll grid position only if unavailable.
+  function tileKey(tile, scroller) {
+    if (tile.dataset.fbdMediaId) return tile.dataset.fbdMediaId;
+    return tilePositionKey(tile, scroller);
+  }
+
+  const isPositionKey = (key) => typeof key === 'string' && /^\d+:\d+$/.test(key);
   const parseKey = (key) => key.split(':').map(Number);
 
-  const compareKeys = (a, b) => {
-    if (!isPositionKey(a) || !isPositionKey(b)) return 0;
-    const [at, al] = parseKey(a);
-    const [bt, bl] = parseKey(b);
-    return at - bt || al - bl;
-  };
-
-  const keysMatch = (a, b) => {
+  const keysMatch = (a, b, tol = 12) => {
+    if (!a || !b) return false;
     if (a === b) return true;
     if (!isPositionKey(a) || !isPositionKey(b)) return false;
     const [at, al] = parseKey(a);
     const [bt, bl] = parseKey(b);
-    return Math.abs(at - bt) <= 8 && Math.abs(al - bl) <= 8;
+    return Math.abs(at - bt) <= tol && Math.abs(al - bl) <= tol;
   };
+
+  function isKeyClaimed(key, posKey, excludeKeys) {
+    if (!excludeKeys || !excludeKeys.length) return false;
+    for (const ex of excludeKeys) {
+      if (!ex) continue;
+      if (key && ex === key) return true;
+      if (posKey && ex === posKey) return true;
+      if (isPositionKey(ex)) {
+        if (posKey && keysMatch(posKey, ex)) return true;
+        if (key && isPositionKey(key) && keysMatch(key, ex)) return true;
+      }
+    }
+    return false;
+  }
 
   let lastScanEntries = [];
 
-  function resolveCanonicalKey(rawKey, title, mediaType) {
+  function resolveCanonicalKey(rawKey, title, mediaType, thumb = '', height = 0) {
     if (
       !rawKey ||
       !isPositionKey(rawKey) ||
@@ -143,21 +186,56 @@
     ) {
       return rawKey;
     }
+    const [rawTop, rawLeft] = parseKey(rawKey);
     const candidates = [];
     for (const k of view.selected) {
-      if (isPositionKey(k) && keysMatch(k, rawKey)) candidates.push({ key: k, score: 2 });
+      if (isPositionKey(k) && keysMatch(k, rawKey)) {
+        const [kt, kl] = parseKey(k);
+        candidates.push({
+          key: k,
+          score: 2,
+          dist: Math.abs(kt - rawTop) + Math.abs(kl - rawLeft),
+        });
+      }
     }
     for (const k of view.statuses.keys()) {
-      if (isPositionKey(k) && keysMatch(k, rawKey)) candidates.push({ key: k, score: 2 });
+      if (isPositionKey(k) && keysMatch(k, rawKey)) {
+        const [kt, kl] = parseKey(k);
+        candidates.push({
+          key: k,
+          score: 2,
+          dist: Math.abs(kt - rawTop) + Math.abs(kl - rawLeft),
+        });
+      }
     }
     for (const entry of lastScanEntries) {
-      if (!isPositionKey(entry.key) || !keysMatch(entry.key, rawKey)) continue;
+      const entryPos = entry.posKey || (isPositionKey(entry.key) ? entry.key : '');
+      if (!entryPos) continue;
+      const [et, el] = parseKey(entryPos);
+      const dist = Math.abs(et - rawTop) + Math.abs(el - rawLeft);
       const sameMeta =
         (!title || entry.title === title) && (!mediaType || entry.mediaType === mediaType);
-      candidates.push({ key: entry.key, score: sameMeta ? 3 : 1 });
+      const sameThumb = thumbsMatch(thumb, entry.thumb);
+      const nearExact = keysMatch(entryPos, rawKey);
+      const maxVertDrift = Math.max(24, (entry.height || height || 120) * 0.5);
+      const sameColumnDrift =
+        Math.abs(el - rawLeft) <= 16 && Math.abs(et - rawTop) < maxVertDrift;
+      if (nearExact) {
+        candidates.push({
+          key: entry.key,
+          score: sameThumb ? 5 : sameMeta ? 4 : 1,
+          dist,
+        });
+      } else if (sameColumnDrift && (sameThumb || (sameMeta && title && title !== '(untitled)'))) {
+        candidates.push({
+          key: entry.key,
+          score: sameThumb ? 5 : 3,
+          dist,
+        });
+      }
     }
     if (!candidates.length) return rawKey;
-    candidates.sort((a, b) => b.score - a.score);
+    candidates.sort((a, b) => b.score - a.score || a.dist - b.dist);
     return candidates[0].key;
   }
 
@@ -190,8 +268,10 @@
       if (Array.isArray(videos) && videos.length > 0) {
         lastScanEntries = videos.map((v) => ({
           key: v.key,
+          posKey: '',
           title: v.title,
           mediaType: v.mediaType || 'VIDEO',
+          thumb: v.thumb || '',
         }));
         return videos;
       }
@@ -205,6 +285,7 @@
     const original = scroller.scrollTop;
     const entries = [];
     const byExactKey = new Map();
+    const byMediaId = new Map();
     let prevStepByEl = new Map();
 
     scroller.scrollTop = 0;
@@ -217,7 +298,9 @@
       for (const tile of downloadableTiles()) {
         const rect = tile.getBoundingClientRect();
         if (rect.width <= 0 || rect.height <= 0) continue;
-        const key = tileKey(tile, scroller);
+        const posKey = tilePositionKey(tile, scroller);
+        const mediaId = tile.dataset.fbdMediaId || '';
+        const key = mediaId || posKey;
         if (!key) continue;
 
         const title = tileTitle(tile);
@@ -228,44 +311,66 @@
         const viewportTop = rect.top;
         const { thumb, thumbType } = extractDomThumb(tile);
 
-        let existing = byExactKey.get(key);
+        let existing = mediaId ? byMediaId.get(mediaId) : null;
+        if (!existing) {
+          const exact = byExactKey.get(key) || (posKey ? byExactKey.get(posKey) : null);
+          if (exact && (!mediaId || !exact.mediaId || exact.mediaId === mediaId)) {
+            existing = exact;
+          }
+        }
         if (!existing) {
           const prev = prevStepByEl.get(tile);
+          const prevMediaId = prev?.entry?.mediaId || '';
+          const mediaIdsConflict = Boolean(mediaId && prevMediaId && mediaId !== prevMediaId);
           // Only treat the same DOM node as the same item if it moved upward in the viewport
           // as scrollTop advanced, proving virtual scroll did not recycle it to a new row.
           if (
             prev &&
+            !mediaIdsConflict &&
             viewportTop < prev.viewportTop &&
-            prev.title === title &&
+            (prev.title === title || prev.title === '(untitled)' || title === '(untitled)') &&
             prev.mediaType === mediaType &&
             Math.abs(prev.left - left) <= 16
           ) {
             existing = prev.entry;
           }
         }
-        if (!existing && isPositionKey(key)) {
-          existing = entries.find(
-            (entry) =>
-              isPositionKey(entry.key) &&
-              entry.title === title &&
-              entry.mediaType === mediaType &&
-              Math.abs(entry.left - left) <= 12 &&
-              Math.abs(entry.top - top) < Math.max(16, Math.min(entry.height, height) * 0.45),
-          );
+        if (!existing) {
+          existing = entries.find((entry) => {
+            if (mediaId && entry.mediaId && mediaId !== entry.mediaId) return false;
+            if (entry.mediaType !== mediaType) return false;
+            if (Math.abs(entry.left - left) > 16) return false;
+            const sameTitle =
+              entry.title === title || entry.title === '(untitled)' || title === '(untitled)';
+            const sameThumb = thumbsMatch(thumb, entry.thumb);
+            if (!sameTitle && !sameThumb) return false;
+            const minH = Math.min(entry.height, height);
+            const maxDelta = sameThumb ? Math.max(24, minH * 0.9) : Math.max(16, minH * 0.7);
+            return Math.abs(entry.top - top) < maxDelta;
+          });
         }
 
         if (existing) {
+          if (existing.title === '(untitled)' && title !== '(untitled)') {
+            existing.title = title;
+          }
           if (!existing.thumb && thumb) {
             existing.thumb = thumb;
             existing.thumbType = thumbType;
           }
-          if (!byExactKey.has(key)) {
-            byExactKey.set(key, existing);
+          if (!existing.mediaId && mediaId) {
+            existing.mediaId = mediaId;
+            existing.key = mediaId;
+            byMediaId.set(mediaId, existing);
           }
+          if (!byExactKey.has(key)) byExactKey.set(key, existing);
+          if (posKey && !byExactKey.has(posKey)) byExactKey.set(posKey, existing);
         } else {
-          existing = { key, title, mediaType, thumb, thumbType, top, left, height };
+          existing = { key, mediaId, posKey, title, mediaType, thumb, thumbType, top, left, height };
           entries.push(existing);
           byExactKey.set(key, existing);
+          if (posKey) byExactKey.set(posKey, existing);
+          if (mediaId) byMediaId.set(mediaId, existing);
         }
 
         currStepByEl.set(tile, { entry: existing, viewportTop, left, title, mediaType });
@@ -279,16 +384,20 @@
       if (scroller.scrollTop === prev) break;
     }
     scroller.scrollTop = original;
-    entries.sort((a, b) => compareKeys(a.key, b.key));
-    lastScanEntries = entries.map(({ key, title, mediaType, top, left }) => ({
+    entries.sort((a, b) => a.top - b.top || a.left - b.left);
+    lastScanEntries = entries.map(({ key, posKey, title, mediaType, thumb, top, left, height }) => ({
       key,
+      posKey,
       title,
       mediaType,
+      thumb,
       top,
       left,
+      height,
     }));
-    return entries.map(({ key, title, mediaType, thumb, thumbType }) => ({
+    return entries.map(({ key, posKey, title, mediaType, thumb, thumbType }) => ({
       key,
+      posKey,
       title,
       mediaType,
       thumb,
@@ -299,91 +408,170 @@
   async function scrollToKey(scroller, key) {
     if (!isPositionKey(key)) {
       await callBridge('sync-dom').catch(() => {});
-      return downloadableTiles().find((t) => t.dataset.fbdMediaId === key);
+      const visible = downloadableTiles().find((t) => t.dataset.fbdMediaId === key);
+      if (visible) return visible;
+
+      // Media ID isn't currently mounted in the virtual scroller; scan to bring it into view.
+      scroller.scrollTop = 0;
+      await sleep(RENDER_WAIT_MS);
+      for (;;) {
+        await callBridge('sync-dom').catch(() => {});
+        const found = downloadableTiles().find((t) => t.dataset.fbdMediaId === key);
+        if (found) return found;
+        if (scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 2) break;
+        const prev = scroller.scrollTop;
+        scroller.scrollTop += Math.floor(scroller.clientHeight * 0.7);
+        await sleep(RENDER_WAIT_MS);
+        if (scroller.scrollTop === prev) break;
+      }
+      return null;
     }
     const [top] = parseKey(key);
     scroller.scrollTop = Math.max(0, top - 120);
     await sleep(RENDER_WAIT_MS);
-    return downloadableTiles().find((t) => keysMatch(tileKey(t, scroller), key));
+    await callBridge('sync-dom').catch(() => {});
+    return downloadableTiles().find((t) => keysMatch(tilePositionKey(t, scroller), key));
   }
 
-  async function locateTileFallback(item) {
+  async function locateTileFallback(item, { excludeKeys = [] } = {}) {
     const scroller = getScroller();
     if (!scroller) throw new Error('Media grid not found');
+
+    const isTileExcluded = (tile) => {
+      const posKey = tilePositionKey(tile, scroller);
+      const mediaId = tile.dataset.fbdMediaId || '';
+      return isKeyClaimed(mediaId || posKey, posKey, excludeKeys);
+    };
+
+    const buildLocated = (tile) => {
+      const posKey = tilePositionKey(tile, scroller);
+      const mediaId = tile.dataset.fbdMediaId || '';
+      return {
+        tile,
+        key: mediaId || posKey || item.key,
+        posKey,
+        mediaId,
+      };
+    };
+
     const atPos = await scrollToKey(scroller, item.key);
-    if (atPos && tileTitle(atPos) === item.title) return { tile: atPos, key: item.key };
+    if (atPos && !isTileExcluded(atPos)) {
+      if (!isPositionKey(item.key)) {
+        return buildLocated(atPos);
+      }
+      if (
+        tileTitle(atPos) === item.title &&
+        (!item.mediaType || tileMediaType(atPos) === item.mediaType)
+      ) {
+        return buildLocated(atPos);
+      }
+    }
 
     if (isPositionKey(item.key)) {
       const [targetTop, targetLeft] = parseKey(item.key);
       const nearby = downloadableTiles()
         .filter(
           (t) =>
+            !isTileExcluded(t) &&
             tileTitle(t) === item.title &&
             (!item.mediaType || tileMediaType(t) === item.mediaType),
         )
         .map((t) => {
-          const k = tileKey(t, scroller);
-          if (!isPositionKey(k)) return null;
-          const [tt, tl] = parseKey(k);
-          return { tile: t, key: k, dist: Math.abs(tt - targetTop) + Math.abs(tl - targetLeft) };
+          const posKey = tilePositionKey(t, scroller);
+          if (!isPositionKey(posKey)) return null;
+          const [tt, tl] = parseKey(posKey);
+          const thumbMatch = thumbsMatch(item.thumb, extractDomThumb(t).thumb);
+          return {
+            tile: t,
+            posKey,
+            thumbMatch,
+            dist: Math.abs(tt - targetTop) + Math.abs(tl - targetLeft),
+          };
         })
         .filter(Boolean)
-        .sort((a, b) => a.dist - b.dist);
-      if (nearby.length && (keysMatch(nearby[0].key, item.key) || nearby[0].dist <= 48)) {
-        return { tile: nearby[0].tile, key: item.key };
+        .sort((a, b) => Number(b.thumbMatch) - Number(a.thumbMatch) || a.dist - b.dist);
+      if (
+        nearby.length &&
+        (nearby[0].thumbMatch || keysMatch(nearby[0].posKey, item.key) || nearby[0].dist <= 48)
+      ) {
+        return buildLocated(nearby[0].tile);
       }
     }
 
     const matches = (await scanAllVideos()).filter(
-      (v) => v.title === item.title && (!item.mediaType || v.mediaType === item.mediaType),
+      (v) =>
+        v.title === item.title &&
+        (!item.mediaType || v.mediaType === item.mediaType) &&
+        !isKeyClaimed(v.key, v.posKey || '', excludeKeys),
     );
-    if (matches.length !== 1) {
-      if (matches.length > 1 && isPositionKey(item.key)) {
-        const [targetTop, targetLeft] = parseKey(item.key);
-        const posMatches = matches
-          .filter((v) => isPositionKey(v.key))
-          .sort((a, b) => {
-            const [at, al] = parseKey(a.key);
-            const [bt, bl] = parseKey(b.key);
-            return (
-              Math.abs(at - targetTop) +
-              Math.abs(al - targetLeft) -
-              (Math.abs(bt - targetTop) + Math.abs(bl - targetLeft))
-            );
-          });
-        if (posMatches.length) {
-          const tile = await scrollToKey(scroller, posMatches[0].key);
-          if (tile) return { tile, key: posMatches[0].key };
-        }
-      }
+    if (!matches.length) {
+      throw new Error('Could not locate an un-downloaded matching tile (layout may have changed)');
+    }
+
+    let chosen = null;
+    if (item.thumb) {
+      const thumbMatches = matches.filter((v) => thumbsMatch(v.thumb, item.thumb));
+      if (thumbMatches.length === 1) chosen = thumbMatches[0];
+    }
+    if (!chosen && matches.length === 1) {
+      chosen = matches[0];
+    }
+    if (!chosen && matches.length > 1 && isPositionKey(item.key)) {
+      const [targetTop, targetLeft] = parseKey(item.key);
+      const posMatches = matches
+        .map((v) => {
+          const pk = v.posKey || (isPositionKey(v.key) ? v.key : '');
+          if (!isPositionKey(pk)) return null;
+          const [at, al] = parseKey(pk);
+          return {
+            entry: v,
+            dist: Math.abs(at - targetTop) + Math.abs(al - targetLeft),
+          };
+        })
+        .filter(Boolean)
+        .sort((a, b) => a.dist - b.dist);
+      if (posMatches.length) chosen = posMatches[0].entry;
+    }
+
+    if (!chosen) {
       throw new Error('The grid layout changed and this item could not be identified');
     }
-    const tile = await scrollToKey(scroller, matches[0].key);
-    if (!tile) throw new Error('Media tile not found');
-    return { tile, key: matches[0].key };
+
+    const targetKey = !isPositionKey(chosen.key) ? chosen.key : chosen.posKey || chosen.key;
+    const tile = await scrollToKey(scroller, targetKey);
+    if (!tile || isTileExcluded(tile)) {
+      throw new Error('Media tile not found');
+    }
+    return buildLocated(tile);
   }
 
   // Primary trigger: invoke Flow's internal service directly via `page-bridge.js`
   // (zero hover, zero menu popup, zero scrolling).
-  // Fallback: click through Flow's menu if internal bridge fails.
-  async function trigger(item, resolution) {
+  // Fallback: click through Flow's menu ONLY if the internal bridge failed
+  // before invoking Flow's download service (never after a timeout or dispatch).
+  async function trigger(item, resolution, { excludeKeys = [], triggerId = 0 } = {}) {
     try {
       return await callBridge('trigger', {
         key: item.key,
         title: item.title,
         mediaType: item.mediaType,
         resolution,
+        excludeKeys,
+        triggerId,
       });
     } catch (bridgeErr) {
-      // If the bridge reported a plan/availability error, surface it directly
-      // rather than falling back to clicking the disabled menu item.
-      const msg = String(bridgeErr?.message || bridgeErr);
-      if (/isn't available|not available|plan|upgrade|seconds/i.test(msg)) {
+      const canFallback =
+        bridgeErr?.fallbackable === true || (!bridgeResponded && bridgeErr?.timedOut === true);
+      if (!canFallback) {
         throw bridgeErr;
       }
     }
 
-    const { tile, key } = await locateTileFallback(item);
+    const { tile, key, posKey, mediaId } = await locateTileFallback(item, { excludeKeys });
+    if (menuItems().length) {
+      closeMenus();
+      await sleep(150);
+    }
     tile.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
     tile.querySelector('button[aria-haspopup="menu"]').click();
 
@@ -404,7 +592,7 @@
       throw new Error(`${resolution} isn't available for this video on your plan`);
     }
     resEntry.click();
-    return { key };
+    return { key, posKey, mediaId };
   }
 
   // ---------------------------------------------------------------------------
@@ -453,8 +641,12 @@
     try {
       let result;
       if (msg.type === 'scan') result = await scanAllVideos();
-      else if (msg.type === 'trigger') result = await trigger(msg.item, msg.resolution);
-      else throw new Error(`Unknown request: ${msg.type}`);
+      else if (msg.type === 'trigger') {
+        result = await trigger(msg.item, msg.resolution, {
+          excludeKeys: msg.excludeKeys || [],
+          triggerId: msg.triggerId || 0,
+        });
+      } else throw new Error(`Unknown request: ${msg.type}`);
       p.postMessage({ id: msg.id, result });
     } catch (err) {
       closeMenus();
@@ -491,7 +683,9 @@
     if (!scroller) return;
     const title = tileTitle(tile);
     const mediaType = tileMediaType(tile);
-    const key = resolveCanonicalKey(tileKey(tile, scroller), title, mediaType);
+    const { thumb, thumbType } = extractDomThumb(tile);
+    const height = Math.round(tile.getBoundingClientRect().height);
+    const key = resolveCanonicalKey(tileKey(tile, scroller), title, mediaType, thumb, height);
     if (!key) return;
 
     const nextChecked = !view.selected.has(key);
@@ -503,7 +697,6 @@
       delete tile.dataset.fbdSelected;
     }
 
-    const { thumb, thumbType } = extractDomThumb(tile);
     port.postMessage({
       type: 'toggle',
       key,
@@ -553,7 +746,9 @@
 
       const title = tileTitle(tile);
       const mediaType = tileMediaType(tile);
-      const key = resolveCanonicalKey(tileKey(tile, scroller), title, mediaType);
+      const { thumb } = extractDomThumb(tile);
+      const height = Math.round(tile.getBoundingClientRect().height);
+      const key = resolveCanonicalKey(tileKey(tile, scroller), title, mediaType, thumb, height);
       const selected = !!key && view.selected.has(key);
       const status = key ? view.statuses.get(key) : '';
 

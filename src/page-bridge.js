@@ -13,8 +13,69 @@
 
   const REQ_EVENT = 'fbd:bridge-req';
   const RES_EVENT = 'fbd:bridge-res';
+  const ASYNC_ERR_EVENT = 'fbd:bridge-async-err';
+  const TRIGGER_SETTLE_GRACE_MS = 250;
 
   const getNs = () => window.default_AiSandboxAngularFrontend;
+
+  function bridgeError(message, { fallbackable = false } = {}) {
+    const err = new Error(message);
+    err.fallbackable = fallbackable;
+    return err;
+  }
+
+  // Invoke Flow's internal download/upscale method without blocking the RPC on
+  // a 1-2 minute server-side upscale. Wait briefly to surface immediate errors,
+  // then return control so the side panel tracks the browser download itself.
+  async function invokeDownloadService(invokeFn, triggerId) {
+    let ret;
+    try {
+      ret = invokeFn();
+    } catch (err) {
+      throw bridgeError(String(err?.message || err), { fallbackable: false });
+    }
+    if (!ret || typeof ret.then !== 'function') return;
+
+    let settled = false;
+    let rejectedErr = null;
+    const watched = Promise.resolve(ret).then(
+      () => {
+        settled = true;
+      },
+      (err) => {
+        settled = true;
+        rejectedErr = err;
+        throw err;
+      },
+    );
+
+    await Promise.race([
+      watched.catch(() => {}),
+      new Promise((resolve) => setTimeout(resolve, TRIGGER_SETTLE_GRACE_MS)),
+    ]);
+
+    if (settled) {
+      if (rejectedErr) {
+        throw bridgeError(String(rejectedErr?.message || rejectedErr), {
+          fallbackable: false,
+        });
+      }
+      return;
+    }
+
+    // Still running asynchronously in Flow (upscaling / fetching). Avoid an
+    // unhandled rejection and surface late failures scoped to this triggerId.
+    watched.catch((err) => {
+      window.dispatchEvent(
+        new CustomEvent(ASYNC_ERR_EVENT, {
+          detail: {
+            triggerId: triggerId || 0,
+            error: String(err?.message || err),
+          },
+        }),
+      );
+    });
+  }
 
   // Capture the LView associated with a `flow-grid-tile-container` element by
   // intercepting Angular's context-restore helper (`_.u`) during a synthetic,
@@ -225,18 +286,20 @@
     return media;
   }
 
-  function findMediaData(pageComp, mediaId, title, mediaType) {
-    const allItems = [
-      ...(pageComp.OA?.() || []),
-      ...(pageComp.ua?.() || []),
-    ];
-    let match = allItems.find(
-      (t) => isDownloadableMediaData(t) && t.primaryMediaId === mediaId,
-    );
+  function findMediaData(pageComp, mediaId, title, mediaType, excludeKeys = []) {
+    const seen = new Set();
+    const allItems = [];
+    for (const item of [...(pageComp.OA?.() || []), ...(pageComp.ua?.() || [])]) {
+      if (!isDownloadableMediaData(item) || seen.has(item.primaryMediaId)) continue;
+      seen.add(item.primaryMediaId);
+      allItems.push(item);
+    }
+    let match = allItems.find((t) => t.primaryMediaId === mediaId);
     if (!match && title) {
+      const excluded = new Set(excludeKeys);
       const byTitle = allItems.filter(
         (t) =>
-          isDownloadableMediaData(t) &&
+          !excluded.has(t.primaryMediaId) &&
           (!mediaType || t.type === mediaType) &&
           getTileTitle(t) === title,
       );
@@ -248,16 +311,27 @@
   // Trigger Flow's internal download / upscale pipeline directly via
   // `ipService.Eu(...)` (video) or `ipService.Xx(...)` (image), bypassing all
   // hover overlays and menus.
-  async function triggerMediaDownload({ key, title, mediaType, resolution }) {
+  async function triggerMediaDownload({
+    key,
+    title,
+    mediaType,
+    resolution,
+    excludeKeys = [],
+    triggerId = 0,
+  }) {
     const _ = getNs();
     const pageComp = getPageComponent();
     if (!_ || !pageComp || !pageComp.Ya) {
-      throw new Error('Flow internal download service unavailable');
+      throw bridgeError('Flow internal download service unavailable', {
+        fallbackable: true,
+      });
     }
     const ipService = pageComp.Ya;
-    const tile = findMediaData(pageComp, key, title, mediaType);
+    const tile = findMediaData(pageComp, key, title, mediaType, excludeKeys);
     if (!tile) {
-      throw new Error('Media item not found in project state');
+      throw bridgeError('Media item not found in project state', {
+        fallbackable: true,
+      });
     }
 
     const isUserUploaded =
@@ -273,29 +347,47 @@
         const options = _.uec(ipService, isUpsampleSupported);
         const chosenOption = options.find((opt) => opt.resolution === resolution);
         if (!chosenOption) {
-          throw new Error(`${resolution} option is not available for this image`);
+          throw bridgeError(`${resolution} option is not available for this image`, {
+            fallbackable: false,
+          });
         }
         if (!chosenOption.Yc) {
-          throw new Error(`${resolution} isn't available for this image on your plan`);
+          throw bridgeError(`${resolution} isn't available for this image on your plan`, {
+            fallbackable: false,
+          });
         }
       } else if (!['1K', '2K', '4K'].includes(resolution)) {
-        throw new Error(`Unsupported image resolution: ${resolution}`);
+        throw bridgeError(`Unsupported image resolution: ${resolution}`, {
+          fallbackable: false,
+        });
       }
 
       if (typeof ipService.Xx !== 'function') {
-        throw new Error('Flow image download service unavailable');
+        throw bridgeError('Flow image download service unavailable', {
+          fallbackable: true,
+        });
       }
 
       const description =
         (tile.displayName || tile.Db?.prompt || title || 'image').trim() || 'image';
 
-      await ipService.Xx({
-        mediaId: tile.primaryMediaId,
-        description,
-        resolution,
-      });
+      await invokeDownloadService(
+        () =>
+          ipService.Xx({
+            mediaId: tile.primaryMediaId,
+            description,
+            resolution,
+          }),
+        triggerId,
+      );
 
-      return { key: tile.primaryMediaId };
+      return { key: tile.primaryMediaId, mediaId: tile.primaryMediaId };
+    }
+
+    if (typeof ipService.Eu !== 'function') {
+      throw bridgeError('Flow video download service unavailable', {
+        fallbackable: true,
+      });
     }
 
     const currentRes =
@@ -316,32 +408,43 @@
       });
       chosenOption = options.find((opt) => opt.label === resolution);
       if (!chosenOption) {
-        throw new Error(`${resolution} option is not available for this video`);
+        throw bridgeError(`${resolution} option is not available for this video`, {
+          fallbackable: false,
+        });
       }
       if (!chosenOption.Yc) {
-        throw new Error(
+        throw bridgeError(
           chosenOption.Yf || `${resolution} isn't available for this video on your plan`,
+          { fallbackable: false },
         );
       }
     } else {
       const resMap = { '270p': 'gif', '720p': 1, '1080p': 2, '4K': 3 };
       const mapped = resMap[resolution];
-      if (mapped === undefined) throw new Error(`Unsupported resolution: ${resolution}`);
+      if (mapped === undefined) {
+        throw bridgeError(`Unsupported resolution: ${resolution}`, {
+          fallbackable: false,
+        });
+      }
       chosenOption = { resolution: mapped };
     }
 
     const description =
       (tile.displayName || tile.Db?.prompt || title || 'video').trim() || 'video';
 
-    await ipService.Eu({
-      mediaId: tile.primaryMediaId,
-      description,
-      resolution: chosenOption.resolution,
-      Mk: chosenOption.Mk,
-      Ue: trimBounds,
-    });
+    await invokeDownloadService(
+      () =>
+        ipService.Eu({
+          mediaId: tile.primaryMediaId,
+          description,
+          resolution: chosenOption.resolution,
+          Mk: chosenOption.Mk,
+          Ue: trimBounds,
+        }),
+      triggerId,
+    );
 
-    return { key: tile.primaryMediaId };
+    return { key: tile.primaryMediaId, mediaId: tile.primaryMediaId };
   }
 
   window.addEventListener(REQ_EVENT, async (event) => {
@@ -363,7 +466,11 @@
     } catch (err) {
       window.dispatchEvent(
         new CustomEvent(RES_EVENT, {
-          detail: { id, error: String(err?.message || err) },
+          detail: {
+            id,
+            error: String(err?.message || err),
+            fallbackable: Boolean(err?.fallbackable),
+          },
         }),
       );
     }
